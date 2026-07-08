@@ -55,18 +55,28 @@ on:
         required: false
       PRODUCTION_ENV:
         required: false
+      EVOLUTION_API_URL:
+        required: false
+      EVOLUTION_API_KEY:
+        required: false
+      WHATSAPP_NOTIFY_NUMBER:
+        required: false
 
 env:
   APP_NAME: ${{ inputs.app_name }}
   REPO_NAME: ${{ inputs.repo_name }}
   NTFY_URL: ${{ secrets.NTFY_URL }}
+  EVOLUTION_API_URL: ${{ secrets.EVOLUTION_API_URL }}
+  EVOLUTION_API_KEY: ${{ secrets.EVOLUTION_API_KEY }}
+  WHATSAPP_NOTIFY_NUMBER: ${{ secrets.WHATSAPP_NOTIFY_NUMBER }}
   COOLIFY_DEPLOY_UUID: ${{ inputs.coolify_deploy_uuid }}
   COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
   COOLIFY_API_URL: ${{ secrets.COOLIFY_API_URL }}
   GHCR_IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.repo_name }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
   GHCR_REGISTRY: ghcr.io
-  CHECKOUT_FETCH_DEPTH: 1
+  # Precisa do range do push para resumir o diff
+  CHECKOUT_FETCH_DEPTH: 0
 
 jobs:
   build-and-push:
@@ -74,28 +84,104 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      push_summary: ${{ steps.summary.outputs.push_summary }}
 
     steps:
-      - name: Notify — iniciando build
-        continue-on-error: true
-        env:
-          COMMIT_MSG: ${{ github.event.head_commit.message }}
-        run: |
-          if [ -z "$NTFY_URL" ]; then
-            echo "NTFY_URL não configurado — pulando notificação."
-            exit 0
-          fi
-          MSG="${COMMIT_MSG:-${{ github.sha }}}"
-          BODY=$(printf 'Step: build-and-push (iniciado)\nCommit: %s\nRun: %s' "$MSG" "$RUN_URL")
-          curl -sf \
-            -H "Title: ${{ env.APP_NAME }} CI — Iniciando build" \
-            --data-binary "$BODY" \
-            "$NTFY_URL" || true
-
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: ${{ env.CHECKOUT_FETCH_DEPTH }}
+
+      - name: Build push change summary
+        id: summary
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          HEAD_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          BEFORE="$BEFORE_SHA"
+          AFTER="$AFTER_SHA"
+
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            BEFORE="$(git rev-list --max-parents=0 HEAD | tail -1)"
+          fi
+
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            BEFORE="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+
+          COMMITS="$(git log --pretty=format:'- %s (%h)' "${BEFORE}..${AFTER}" 2>/dev/null || git log -1 --pretty=format:'- %s (%h)')"
+          if [ -z "$COMMITS" ]; then
+            COMMITS="- ${HEAD_MSG:-$(git log -1 --pretty=%s)} (${AFTER:0:7})"
+          fi
+          COMMIT_COUNT="$(printf '%s\n' "$COMMITS" | grep -c '^-' || true)"
+
+          STAT="$(git diff --stat "${BEFORE}..${AFTER}" 2>/dev/null | tail -20 || true)"
+          FILES="$(git diff --name-status "${BEFORE}..${AFTER}" 2>/dev/null | head -40 || true)"
+          SHORTSTAT="$(git diff --shortstat "${BEFORE}..${AFTER}" 2>/dev/null || true)"
+
+          # Agrupa pastas de topo para leitura rápida do impacto
+          TOP_DIRS="$(
+            git diff --name-only "${BEFORE}..${AFTER}" 2>/dev/null \
+              | awk -F/ 'NF>1{print $1} NF==1{print "(root)"}' \
+              | sort | uniq -c | sort -nr | head -8 \
+              | awk '{printf "%s×%s ", $1, $2}' || true
+          )"
+
+          SUMMARY="$(printf '%s — push em %s\n\nCommits (%s):\n%s\n\nImpacto: %s\nÁreas: %s\n\nArquivos:\n%s\n\nDiff stat:\n%s\n\nRun: %s' \
+            "${{ env.APP_NAME }}" \
+            "${{ github.ref_name }}" \
+            "${COMMIT_COUNT}" \
+            "${COMMITS}" \
+            "${SHORTSTAT:-n/A}" \
+            "${TOP_DIRS:-n/A}" \
+            "${FILES:-n/A}" \
+            "${STAT:-n/A}" \
+            "${RUN_URL}")"
+
+          # Limita tamanho (WhatsApp/ntfy)
+          SUMMARY="$(printf '%s' "$SUMMARY" | head -c 3500)"
+          {
+            echo "push_summary<<SUMMARY_EOF"
+            printf '%s\n' "$SUMMARY"
+            echo "SUMMARY_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "==== Push summary ===="
+          printf '%s\n' "$SUMMARY"
+
+      - name: Notify — push summary (ntfy + WhatsApp)
+        continue-on-error: true
+        env:
+          PUSH_SUMMARY: ${{ steps.summary.outputs.push_summary }}
+        run: |
+          set +e
+          TITLE="${{ env.APP_NAME }} — o que mudou no push"
+          BODY="$PUSH_SUMMARY"
+
+          if [ -n "$NTFY_URL" ]; then
+            curl -sf \
+              -H "Title: $TITLE" \
+              -H "Tags: memo,rocket" \
+              --data-binary "$BODY" \
+              "$NTFY_URL" || true
+          else
+            echo "NTFY_URL não configurado — pulando ntfy."
+          fi
+
+          if [ -n "$EVOLUTION_API_URL" ] && [ -n "$EVOLUTION_API_KEY" ] && [ -n "$WHATSAPP_NOTIFY_NUMBER" ]; then
+            NUMBER="$(printf '%s' "$WHATSAPP_NOTIFY_NUMBER" | tr -cd '0-9')"
+            # EVOLUTION_API_URL = URL completa: https://host/message/sendText/<instance>
+            PAYLOAD=$(jq -n --arg number "$NUMBER" --arg text "$BODY" '{number:$number, text:$text}')
+            curl -sf -X POST "$EVOLUTION_API_URL" \
+              -H "Content-Type: application/json" \
+              -H "apikey: $EVOLUTION_API_KEY" \
+              --data-binary "$PAYLOAD" || true
+          else
+            echo "WhatsApp (Evolution) não configurado — pulando. Secrets: EVOLUTION_API_URL, EVOLUTION_API_KEY, WHATSAPP_NOTIFY_NUMBER."
+          fi
 
       - name: Login to GHCR
         uses: docker/login-action@v3
@@ -137,10 +223,11 @@ jobs:
       - name: Notify — build concluído
         if: success()
         continue-on-error: true
+        env:
+          PUSH_SUMMARY: ${{ steps.summary.outputs.push_summary }}
         run: |
           if [ -z "$NTFY_URL" ]; then exit 0; fi
-          MSG=$(git log -1 --pretty=%B)
-          BODY=$(printf 'Step: build-and-push (concluído)\nCommit: %s' "$MSG")
+          BODY=$(printf 'Build OK\n\n%s' "$PUSH_SUMMARY")
           curl -sf \
             -H "Title: ${{ env.APP_NAME }} CI — Build OK" \
             -H "Tags: white_check_mark" \
@@ -150,16 +237,26 @@ jobs:
       - name: Notify — build falhou
         if: failure()
         continue-on-error: true
+        env:
+          PUSH_SUMMARY: ${{ steps.summary.outputs.push_summary }}
         run: |
-          if [ -z "$NTFY_URL" ]; then exit 0; fi
-          MSG=$(git log -1 --pretty=%B)
-          BODY=$(printf 'Step: build-and-push (falhou)\nCommit: %s\nRun: %s' "$MSG" "$RUN_URL")
-          curl -sf \
-            -H "Title: ${{ env.APP_NAME }} CI — Build FALHOU" \
-            -H "Priority: high" \
-            -H "Tags: x" \
-            --data-binary "$BODY" \
-            "$NTFY_URL" || true
+          BODY=$(printf 'Build FALHOU\nRun: %s\n\n%s' "$RUN_URL" "$PUSH_SUMMARY")
+          if [ -n "$NTFY_URL" ]; then
+            curl -sf \
+              -H "Title: ${{ env.APP_NAME }} CI — Build FALHOU" \
+              -H "Priority: high" \
+              -H "Tags: x" \
+              --data-binary "$BODY" \
+              "$NTFY_URL" || true
+          fi
+          if [ -n "$EVOLUTION_API_URL" ] && [ -n "$EVOLUTION_API_KEY" ] && [ -n "$WHATSAPP_NOTIFY_NUMBER" ]; then
+            NUMBER="$(printf '%s' "$WHATSAPP_NOTIFY_NUMBER" | tr -cd '0-9')"
+            PAYLOAD=$(jq -n --arg number "$NUMBER" --arg text "$BODY" '{number:$number, text:$text}')
+            curl -sf -X POST "$EVOLUTION_API_URL" \
+              -H "Content-Type: application/json" \
+              -H "apikey: $EVOLUTION_API_KEY" \
+              --data-binary "$PAYLOAD" || true
+          fi
 
   cleanup:
     needs: build-and-push
@@ -180,22 +277,6 @@ jobs:
     if: github.ref == format('refs/heads/{0}', inputs.deploy_branch)
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ env.CHECKOUT_FETCH_DEPTH }}
-
-      - name: Notify — deploy iniciado
-        continue-on-error: true
-        run: |
-          if [ -z "$NTFY_URL" ]; then exit 0; fi
-          MSG=$(git log -1 --pretty=%B)
-          BODY=$(printf 'Step: deploy (iniciado)\nCommit: %s' "$MSG")
-          curl -sf \
-            -H "Title: ${{ env.APP_NAME }} CI — Deploy" \
-            --data-binary "$BODY" \
-            "$NTFY_URL" || true
-
       - name: Trigger Coolify
         run: |
           if [ -z "$COOLIFY_DEPLOY_UUID" ] || [ -z "$COOLIFY_TOKEN" ] || [ -z "$COOLIFY_API_URL" ]; then
@@ -209,26 +290,46 @@ jobs:
       - name: Notify — deploy concluído
         if: success()
         continue-on-error: true
+        env:
+          PUSH_SUMMARY: ${{ needs.build-and-push.outputs.push_summary }}
         run: |
-          if [ -z "$NTFY_URL" ]; then exit 0; fi
-          MSG=$(git log -1 --pretty=%B)
-          BODY=$(printf 'Step: deploy (Coolify disparado)\nCommit: %s' "$MSG")
-          curl -sf \
-            -H "Title: ${{ env.APP_NAME }} CI — Deploy OK" \
-            -H "Tags: white_check_mark" \
-            --data-binary "$BODY" \
-            "$NTFY_URL" || true
+          BODY=$(printf 'Deploy Coolify disparado\n\n%s' "$PUSH_SUMMARY")
+          if [ -n "$NTFY_URL" ]; then
+            curl -sf \
+              -H "Title: ${{ env.APP_NAME }} CI — Deploy OK" \
+              -H "Tags: white_check_mark" \
+              --data-binary "$BODY" \
+              "$NTFY_URL" || true
+          fi
+          if [ -n "$EVOLUTION_API_URL" ] && [ -n "$EVOLUTION_API_KEY" ] && [ -n "$WHATSAPP_NOTIFY_NUMBER" ]; then
+            NUMBER="$(printf '%s' "$WHATSAPP_NOTIFY_NUMBER" | tr -cd '0-9')"
+            PAYLOAD=$(jq -n --arg number "$NUMBER" --arg text "$BODY" '{number:$number, text:$text}')
+            curl -sf -X POST "$EVOLUTION_API_URL" \
+              -H "Content-Type: application/json" \
+              -H "apikey: $EVOLUTION_API_KEY" \
+              --data-binary "$PAYLOAD" || true
+          fi
 
       - name: Notify — deploy falhou
         if: failure()
         continue-on-error: true
+        env:
+          PUSH_SUMMARY: ${{ needs.build-and-push.outputs.push_summary }}
         run: |
-          if [ -z "$NTFY_URL" ]; then exit 0; fi
-          MSG=$(git log -1 --pretty=%B)
-          BODY=$(printf 'Step: deploy (falhou)\nCommit: %s\nRun: %s' "$MSG" "$RUN_URL")
-          curl -sf \
-            -H "Title: ${{ env.APP_NAME }} CI — Deploy FALHOU" \
-            -H "Priority: high" \
-            -H "Tags: x" \
-            --data-binary "$BODY" \
-            "$NTFY_URL" || true
+          BODY=$(printf 'Deploy FALHOU\nRun: %s\n\n%s' "$RUN_URL" "$PUSH_SUMMARY")
+          if [ -n "$NTFY_URL" ]; then
+            curl -sf \
+              -H "Title: ${{ env.APP_NAME }} CI — Deploy FALHOU" \
+              -H "Priority: high" \
+              -H "Tags: x" \
+              --data-binary "$BODY" \
+              "$NTFY_URL" || true
+          fi
+          if [ -n "$EVOLUTION_API_URL" ] && [ -n "$EVOLUTION_API_KEY" ] && [ -n "$WHATSAPP_NOTIFY_NUMBER" ]; then
+            NUMBER="$(printf '%s' "$WHATSAPP_NOTIFY_NUMBER" | tr -cd '0-9')"
+            PAYLOAD=$(jq -n --arg number "$NUMBER" --arg text "$BODY" '{number:$number, text:$text}')
+            curl -sf -X POST "$EVOLUTION_API_URL" \
+              -H "Content-Type: application/json" \
+              -H "apikey: $EVOLUTION_API_KEY" \
+              --data-binary "$PAYLOAD" || true
+          fi

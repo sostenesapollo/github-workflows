@@ -1,27 +1,26 @@
 # github-workflows
 
-Workflows reutilizáveis para CI/CD.
+Workflows reutilizáveis para CI/CD dos projetos (tunells, giftsqr, findclientsapp, etc.).
 
 ## Workflows
 
 ### `docker-coolify-deploy.yml`
 
-Build Docker → push GHCR → cleanup de tags antigas → deploy no Coolify + notificações ntfy.
+Build Docker → push GHCR → cleanup de tags antigas → deploy no Coolify + **notificações com resumo do push** (ntfy + WhatsApp via Evolution).
+
+No início do job o workflow analisa o range do push (`before..sha`): commits, `git diff --stat`, lista de arquivos e pastas mais atingidas. Esse resumo vai para:
+
+1. **ntfy** (`NTFY_URL`) — na abertura do push, no build OK/falha e no deploy OK/falha  
+2. **WhatsApp** (Evolution) — no resumo do push e em falhas/OK de deploy (quando configurado)
 
 ## Uso em um projeto
-
-Crie `.github/workflows/deploy.yml`:
 
 ```yaml
 name: Build & Push Docker
 
 on:
   push:
-    branches: [master]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'scripts/**'
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -37,26 +36,33 @@ jobs:
     with:
       app_name: Meu App
       repo_name: meu-repo
+      deploy_branch: main
       coolify_deploy_uuid: xxxxxxxxxxxxxxxxxxxxxxxx
     secrets:
       COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
       COOLIFY_API_URL: ${{ secrets.COOLIFY_API_URL }}
       NTFY_URL: ${{ secrets.NTFY_URL }}
       PRODUCTION_ENV: ${{ secrets.PRODUCTION_ENV }}
+      EVOLUTION_API_URL: ${{ secrets.EVOLUTION_API_URL }}
+      EVOLUTION_API_KEY: ${{ secrets.EVOLUTION_API_KEY }}
+      WHATSAPP_NOTIFY_NUMBER: ${{ secrets.WHATSAPP_NOTIFY_NUMBER }}
 ```
 
-## Secrets
+Alternativa: `secrets: inherit` se os secrets estiverem no repo/org com os mesmos nomes.
 
-Configure no **repositório do app** ou na **organização** (recomendado para valores compartilhados entre vários apps).
+## Secrets
 
 | Secret | Obrigatório | Descrição |
 |--------|-------------|-----------|
 | `COOLIFY_TOKEN` | Para deploy | Token da API Coolify |
-| `COOLIFY_API_URL` | Para deploy | URL base da API de deploy (ex. `https://coolify.exemplo.com/api/v1/deploy`) |
-| `NTFY_URL` | Para notificações | URL completa do tópico ntfy (ex. `https://ntfy.sh/meu-topico-secreto`) |
+| `COOLIFY_API_URL` | Para deploy | URL da API de deploy |
+| `NTFY_URL` | Para ntfy | URL completa do tópico (ex. `https://ntfy.sh/sostenes_alertas`) |
 | `PRODUCTION_ENV` | Opcional | Conteúdo do `.env.production` para o build |
+| `EVOLUTION_API_URL` | Para WhatsApp | URL completa `…/message/sendText/<instance>` |
+| `EVOLUTION_API_KEY` | Para WhatsApp | Header `apikey` da Evolution |
+| `WHATSAPP_NOTIFY_NUMBER` | Para WhatsApp | Seu número E.164 sem `+` (ex. `5599988284904`) |
 
-**Dica:** coloque `COOLIFY_TOKEN`, `COOLIFY_API_URL` e `NTFY_URL` como secrets de **organização** para não repetir em cada repo. `coolify_deploy_uuid` e `PRODUCTION_ENV` ficam por app (input + secret do repo).
+**Dica:** coloque `COOLIFY_TOKEN`, `COOLIFY_API_URL`, `NTFY_URL`, `EVOLUTION_*` e `WHATSAPP_NOTIFY_NUMBER` como secrets de **organização** (ou no repo `github-workflows` não ajuda — precisa estar em cada app caller, ou usar org + `secrets: inherit`).
 
 ## Inputs opcionais
 
@@ -71,18 +77,10 @@ Configure no **repositório do app** ou na **organização** (recomendado para v
 
 ## Versionamento
 
-Use `@v1`, `@v2`, etc. nos projetos. Atualize a tag ao mudar o workflow central.
+Use `@v2` nos projetos. Ao mudar o workflow central:
 
 ```bash
-git tag v2
-git push origin v2
+git tag -f v2
+git push origin main
+git push origin v2 --force
 ```
-
-## Primeiro setup
-
-```bash
-gh repo create sostenesapollo/github-workflows --public --source=. --push
-git tag v2 && git push origin v2
-```
-
-O repositório precisa ser **público** (ou na mesma org com acesso) para o `uses:` funcionar.
