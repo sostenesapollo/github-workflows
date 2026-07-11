@@ -46,6 +46,16 @@ on:
         required: false
         type: number
         default: 2
+      upload_sourcemaps:
+        description: Fazer build Next.js no runner e subir sourcemaps ao PostHog
+        required: false
+        type: boolean
+        default: false
+      posthog_host:
+        description: Host do PostHog (reverse proxy ou api.posthog.com)
+        required: false
+        type: string
+        default: 'https://us.i.posthog.com'
     secrets:
       COOLIFY_TOKEN:
         required: false
@@ -60,6 +70,8 @@ on:
       EVOLUTION_API_KEY:
         required: false
       WHATSAPP_NOTIFY_NUMBER:
+        required: false
+      POSTHOG_API_KEY:
         required: false
 
 env:
@@ -333,3 +345,58 @@ jobs:
               -H "apikey: $EVOLUTION_API_KEY" \
               --data-binary "$PAYLOAD" || true
           fi
+
+  upload-sourcemaps:
+    runs-on: ubuntu-latest
+    if: inputs.upload_sourcemaps == true
+    needs: build-and-push
+    permissions:
+      contents: read
+    env:
+      POSTHOG_HOST: ${{ inputs.posthog_host }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ env.CHECKOUT_FETCH_DEPTH }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Create .env.production for build
+        env:
+          PRODUCTION_ENV: ${{ secrets.PRODUCTION_ENV }}
+        run: |
+          if [ -n "$PRODUCTION_ENV" ]; then
+            printf '%s\n' "$PRODUCTION_ENV" > .env.production
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Next.js with sourcemaps
+        env:
+          PRODUCTION_BROWSER_SOURCE_MAPS: 'true'
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npx next build || npm run build
+
+      - name: Upload sourcemaps to PostHog
+        env:
+          POSTHOG_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
+        run: |
+          if [ -z "$POSTHOG_API_KEY" ]; then
+            echo "POSTHOG_API_KEY not set — skipping upload"
+            exit 0
+          fi
+          npx posthog-cli sourcemaps upload \
+            --host "$POSTHOG_HOST" \
+            --api-key "$POSTHOG_API_KEY" \
+            --dist-dir .next/static \
+            --ignore ".next/static/media" \
+            --commit "$GITHUB_SHA" \
+            --repository "$GITHUB_REPOSITORY" \
+            --branch "${GITHUB_REF##*/}" || true
