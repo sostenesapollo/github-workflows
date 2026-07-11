@@ -56,6 +56,11 @@ on:
         required: false
         type: string
         default: 'https://us.i.posthog.com'
+      posthog_project_id:
+        description: ID do projeto PostHog para upload de sourcemaps
+        required: false
+        type: string
+        default: ''
     secrets:
       COOLIFY_TOKEN:
         required: false
@@ -353,7 +358,9 @@ jobs:
     permissions:
       contents: read
     env:
-      POSTHOG_HOST: ${{ inputs.posthog_host }}
+      POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
+      POSTHOG_CLI_HOST: ${{ inputs.posthog_host }}
+      POSTHOG_CLI_PROJECT_ID: ${{ inputs.posthog_project_id }}
 
     steps:
       - name: Checkout
@@ -382,21 +389,21 @@ jobs:
         env:
           PRODUCTION_BROWSER_SOURCE_MAPS: 'true'
           NEXT_TELEMETRY_DISABLED: '1'
-        run: npx next build || npm run build
+        run: npx next build
 
-      - name: Upload sourcemaps to PostHog
+      - name: Inject and upload sourcemaps to PostHog
         env:
-          POSTHOG_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
+          POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
+          POSTHOG_CLI_HOST: ${{ inputs.posthog_host }}
+          POSTHOG_CLI_PROJECT_ID: ${{ inputs.posthog_project_id }}
         run: |
-          if [ -z "$POSTHOG_API_KEY" ]; then
+          if [ -z "$POSTHOG_CLI_API_KEY" ]; then
             echo "POSTHOG_API_KEY not set — skipping upload"
             exit 0
           fi
-          npx posthog-cli sourcemaps upload \
-            --host "$POSTHOG_HOST" \
-            --api-key "$POSTHOG_API_KEY" \
-            --dist-dir .next/static \
-            --ignore ".next/static/media" \
-            --commit "$GITHUB_SHA" \
-            --repository "$GITHUB_REPOSITORY" \
-            --branch "${GITHUB_REF##*/}" || true
+          if [ -z "$POSTHOG_CLI_PROJECT_ID" ]; then
+            echo "POSTHOG_CLI_PROJECT_ID not set — skipping upload"
+            exit 0
+          fi
+          npx @posthog/cli sourcemap inject --directory .next/static || true
+          npx @posthog/cli sourcemap upload --directory .next/static --release-name giftsqr --release-version "$GITHUB_SHA" || true
