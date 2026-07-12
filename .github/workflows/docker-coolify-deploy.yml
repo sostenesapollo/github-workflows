@@ -355,12 +355,16 @@ jobs:
     runs-on: ubuntu-latest
     if: inputs.upload_sourcemaps == true
     needs: build-and-push
+    # Best-effort: Docker/deploy already succeeded; don't fail the whole pipeline on OOM/upload.
+    continue-on-error: true
     permissions:
       contents: read
     env:
       POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
       POSTHOG_CLI_HOST: ${{ inputs.posthog_host }}
       POSTHOG_CLI_PROJECT_ID: ${{ inputs.posthog_project_id }}
+      # Source-map builds are memory-heavy on large Next apps (default ~2GB heap OOMs).
+      NODE_OPTIONS: --max-old-space-size=6144
 
     steps:
       - name: Checkout
@@ -398,12 +402,21 @@ jobs:
           node-version: 20
           cache: ${{ steps.pkg.outputs.manager }}
 
+      - name: Setup Node (bun / next)
+        if: steps.pkg.outputs.manager == 'bun'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Create .env.production for build
         env:
           PRODUCTION_ENV: ${{ secrets.PRODUCTION_ENV }}
         run: |
           if [ -n "$PRODUCTION_ENV" ]; then
             printf '%s\n' "$PRODUCTION_ENV" > .env.production
+            echo "Wrote .env.production ($(grep -c '^NEXT_PUBLIC_' .env.production || true) NEXT_PUBLIC_* vars)"
+          else
+            echo "PRODUCTION_ENV empty — building without .env.production"
           fi
 
       - name: Install dependencies
@@ -413,11 +426,20 @@ jobs:
             pnpm) pnpm install --frozen-lockfile ;;
             npm) npm ci ;;
           esac
+          # Bun may block postinstalls (prisma generate); always generate explicitly.
+          if [ -f prisma/schema.prisma ]; then
+            case "${{ steps.pkg.outputs.manager }}" in
+              bun) bunx prisma generate ;;
+              pnpm) pnpm exec prisma generate ;;
+              npm) npx prisma generate ;;
+            esac
+          fi
 
       - name: Build Next.js with sourcemaps
         env:
           PRODUCTION_BROWSER_SOURCE_MAPS: 'true'
           NEXT_TELEMETRY_DISABLED: '1'
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           case "${{ steps.pkg.outputs.manager }}" in
             bun) bunx next build ;;
