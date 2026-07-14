@@ -236,6 +236,18 @@ jobs:
           platforms: ${{ inputs.platforms }}
           provenance: false
           sbom: false
+          # Sourcemaps must be injected/uploaded from THIS exact build (the one
+          # that ships) or PostHog ends up with maps for chunk hashes no
+          # browser ever requests. The Dockerfile no-ops these when
+          # NEXT_BUILD_SOURCEMAPS is false or the secret is empty.
+          build-args: |
+            NEXT_BUILD_SOURCEMAPS=${{ inputs.upload_sourcemaps }}
+            POSTHOG_RELEASE_NAME=${{ inputs.repo_name }}
+            POSTHOG_RELEASE_VERSION=${{ github.sha }}
+            POSTHOG_PROJECT_ID=${{ inputs.posthog_project_id }}
+            POSTHOG_HOST=${{ inputs.posthog_host }}
+          secrets: |
+            posthog_api_key=${{ secrets.POSTHOG_API_KEY }}
 
       - name: Notify — build concluído
         if: success()
@@ -350,123 +362,3 @@ jobs:
               -H "apikey: $EVOLUTION_API_KEY" \
               --data-binary "$PAYLOAD" || true
           fi
-
-  upload-sourcemaps:
-    runs-on: ubuntu-latest
-    if: inputs.upload_sourcemaps == true
-    needs: build-and-push
-    # Best-effort: Docker/deploy already succeeded; don't fail the whole pipeline on OOM/upload.
-    continue-on-error: true
-    permissions:
-      contents: read
-    env:
-      POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
-      POSTHOG_CLI_HOST: ${{ inputs.posthog_host }}
-      POSTHOG_CLI_PROJECT_ID: ${{ inputs.posthog_project_id }}
-      # Source-map builds are memory-heavy on large Next apps (default ~2GB heap OOMs).
-      NODE_OPTIONS: --max-old-space-size=6144
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ env.CHECKOUT_FETCH_DEPTH }}
-
-      - name: Detect package manager
-        id: pkg
-        run: |
-          if [ -f bun.lockb ] || [ -f bun.lock ]; then
-            echo "manager=bun" >> "$GITHUB_OUTPUT"
-          elif [ -f pnpm-lock.yaml ]; then
-            echo "manager=pnpm" >> "$GITHUB_OUTPUT"
-          elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
-            echo "manager=npm" >> "$GITHUB_OUTPUT"
-          else
-            echo "No lockfile found (need bun.lockb/bun.lock, pnpm-lock.yaml, or package-lock.json)" >&2
-            exit 1
-          fi
-          echo "Detected package manager: $(grep manager= "$GITHUB_OUTPUT" | cut -d= -f2)"
-
-      - name: Setup Bun
-        if: steps.pkg.outputs.manager == 'bun'
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup pnpm
-        if: steps.pkg.outputs.manager == 'pnpm'
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node
-        if: steps.pkg.outputs.manager != 'bun'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: ${{ steps.pkg.outputs.manager }}
-
-      - name: Setup Node (bun / next)
-        if: steps.pkg.outputs.manager == 'bun'
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Create .env.production for build
-        env:
-          PRODUCTION_ENV: ${{ secrets.PRODUCTION_ENV }}
-        run: |
-          if [ -n "$PRODUCTION_ENV" ]; then
-            printf '%s\n' "$PRODUCTION_ENV" > .env.production
-            echo "Wrote .env.production ($(grep -c '^NEXT_PUBLIC_' .env.production || true) NEXT_PUBLIC_* vars)"
-          else
-            echo "PRODUCTION_ENV empty — building without .env.production"
-          fi
-
-      - name: Install dependencies
-        run: |
-          case "${{ steps.pkg.outputs.manager }}" in
-            bun) bun install --frozen-lockfile ;;
-            pnpm) pnpm install --frozen-lockfile ;;
-            npm) npm ci ;;
-          esac
-          # Bun may block postinstalls (prisma generate); always generate explicitly.
-          if [ -f prisma/schema.prisma ]; then
-            case "${{ steps.pkg.outputs.manager }}" in
-              bun) bunx prisma generate ;;
-              pnpm) pnpm exec prisma generate ;;
-              npm) npx prisma generate ;;
-            esac
-          fi
-
-      - name: Build Next.js with sourcemaps
-        env:
-          PRODUCTION_BROWSER_SOURCE_MAPS: 'true'
-          NEXT_TELEMETRY_DISABLED: '1'
-          NODE_OPTIONS: --max-old-space-size=6144
-        run: |
-          case "${{ steps.pkg.outputs.manager }}" in
-            bun) bunx next build ;;
-            pnpm) pnpm exec next build ;;
-            npm) npx next build ;;
-          esac
-
-      - name: Inject and upload sourcemaps to PostHog
-        env:
-          POSTHOG_CLI_API_KEY: ${{ secrets.POSTHOG_API_KEY }}
-          POSTHOG_CLI_HOST: ${{ inputs.posthog_host }}
-          POSTHOG_CLI_PROJECT_ID: ${{ inputs.posthog_project_id }}
-          PKG_MANAGER: ${{ steps.pkg.outputs.manager }}
-          RELEASE_NAME: ${{ inputs.repo_name }}
-        run: |
-          if [ -z "$POSTHOG_CLI_API_KEY" ]; then
-            echo "POSTHOG_API_KEY not set — skipping upload"
-            exit 0
-          fi
-          if [ -z "$POSTHOG_CLI_PROJECT_ID" ]; then
-            echo "POSTHOG_CLI_PROJECT_ID not set — skipping upload"
-            exit 0
-          fi
-          case "$PKG_MANAGER" in
-            bun) RUNNER=(bunx) ;;
-            pnpm) RUNNER=(pnpm exec) ;;
-            *) RUNNER=(npx) ;;
-          esac
-          "${RUNNER[@]}" @posthog/cli sourcemap inject --directory .next/static || true
-          "${RUNNER[@]}" @posthog/cli sourcemap upload --directory .next/static --release-name "$RELEASE_NAME" --release-version "$GITHUB_SHA" || true
