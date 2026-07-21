@@ -222,6 +222,61 @@ jobs:
             echo "secrets.PRODUCTION_ENV not set — building without .env.production"
           fi
 
+      # Injeta commit + recentes para a página /u (produção sem .git).
+      - name: Write build-info.json
+        run: |
+          set -euo pipefail
+          COUNT=8
+          COMMIT="$(git rev-parse HEAD)"
+          SHORT="$(git rev-parse --short=7 HEAD)"
+          BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+          MESSAGE="$(git log -1 --pretty=%s)"
+          BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          JSON="$(
+            COUNT="$COUNT" COMMIT="$COMMIT" SHORT="$SHORT" BRANCH="$BRANCH" \
+            MESSAGE="$MESSAGE" BUILT_AT="$BUILT_AT" python3 - <<'PY'
+          import json, os, subprocess
+          count = int(os.environ["COUNT"])
+          commits = []
+          log = subprocess.check_output(
+              ["git", "log", f"-{count}", "--pretty=format:%H%x09%h%x09%cI%x09%s"],
+              text=True,
+          )
+          for line in log.splitlines():
+              if not line.strip():
+                  continue
+              full, short, authored_at, message = line.split("\t", 3)
+              commits.append({
+                  "hash": full,
+                  "short": short,
+                  "authored_at": authored_at,
+                  "message": message,
+              })
+          print(json.dumps({
+              "commit": os.environ["COMMIT"],
+              "commit_short": os.environ["SHORT"],
+              "branch": os.environ["BRANCH"],
+              "message": os.environ.get("MESSAGE") or None,
+              "built_at": os.environ["BUILT_AT"],
+              "commits": commits,
+          }, ensure_ascii=False, indent=2))
+          PY
+          )"
+          for dest in \
+            build-info.json \
+            public/build-info.json \
+            web/build-info.json \
+            web/public/build-info.json \
+            saas/build-info.json \
+            saas/public/build-info.json
+          do
+            dir="$(dirname "$dest")"
+            if [ "$dir" = "." ] || [ -d "$dir" ]; then
+              printf '%s\n' "$JSON" >"$dest"
+              echo "build-info → $dest ($SHORT)"
+            fi
+          done
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
