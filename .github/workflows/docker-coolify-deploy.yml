@@ -367,9 +367,14 @@ jobs:
             echo "COOLIFY_DEPLOY_UUID, COOLIFY_TOKEN ou COOLIFY_API_URL não configurados — pulando deploy."
             exit 0
           fi
-          curl -sf -X GET \
-            "${COOLIFY_API_URL}?uuid=${COOLIFY_DEPLOY_UUID}&force=false" \
-            -H "Authorization: Bearer ${COOLIFY_TOKEN}"
+          # Coolify responde 405 a GET desde a v4: o endpoint /api/v1/deploy
+          # só aceita POST com JSON e devolve a lista de deployments.
+          RESP=$(curl -sS -X POST "${COOLIFY_API_URL}" \
+            -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "{\"uuid\":\"${COOLIFY_DEPLOY_UUID}\",\"force\":false}")
+          echo "$RESP"
+          echo "$RESP" | grep -q '"deployments"' || { echo "Coolify nao enfileirou o deploy"; exit 1; }
 
       - name: Notify — deploy concluído
         if: success()
